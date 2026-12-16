@@ -7,19 +7,6 @@ extension NSScreen {
     var did: ID { (deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0 }
     static var external: [NSScreen] { screens.filter { $0.did != 0 && CGDisplayIsBuiltin($0.did) == 0 && CGDisplayIsInMirrorSet($0.did) == 0 } }
 }
-extension CGDisplayMode {
-    var retina: Bool { pixelWidth > width && pixelHeight > height }
-    var title: String {
-        "\(width) × \(height)" + (retina ? "   HiDPI" : "") + (refreshRate > 0 ? String(format:"   %.5g Гц",refreshRate) : "")
-    }
-}
-func modes(_ id: ID) -> [CGDisplayMode] {
-    let opts = [kCGDisplayShowDuplicateLowResolutionModes as String:true] as CFDictionary
-    let list = CGDisplayCopyAllDisplayModes(id,opts) as? [CGDisplayMode] ?? []
-    var seen = Set<String>()
-    return list.filter { $0.isUsableForDesktopGUI() && seen.insert($0.title).inserted }
-        .sorted { $0.width == $1.width ? $0.refreshRate > $1.refreshRate : $0.width > $1.width }
-}
 let queue = DispatchQueue(label:"local.macdisplay.ddc")
 func ddc(_ id: ID,_ command:String,_ value:Int? = nil) -> Int? {
     guard CGDisplayIsOnline(id) != 0, CGDisplayIsBuiltin(id) == 0, CGDisplayIsInMirrorSet(id) == 0 else { return nil }
@@ -43,8 +30,8 @@ final class Monitor: ObservableObject {
     @Published var level = 100.0
     @Published var maximum: Int?
     @Published var note = "Проверка DDC/CI…"
-    @Published var current: CGDisplayMode?
-    @Published var choices: [CGDisplayMode] = []
+    @Published var current: MonitorMode?
+    @Published var choices: [MonitorMode] = []
     private var shade: NSWindow?
     private var generation=0
     private var activeWrite:DispatchWorkItem?
@@ -75,7 +62,7 @@ final class Monitor: ObservableObject {
         probe()
     }
     func refresh() {
-        current=CGDisplayCopyDisplayMode(id)
+        current=MonitorMode.current(id)
         choices=modes(id)
         if let screen=live {shade?.setFrame(screen.frame,display:true)}
     }
@@ -227,16 +214,32 @@ final class Monitor: ObservableObject {
         sleep()
         shade?.orderOut(nil)
     }
-    func apply(_ mode:CGDisplayMode) {
-        guard mode.retina, live != nil, let old = CGDisplayCopyDisplayMode(id), old.title != mode.title,
-              modes(id).contains(where: { $0.title == mode.title }) else { return }
-        let alert = NSAlert()
-        guard CGDisplaySetDisplayMode(id,mode,nil) == .success else {
-            alert.messageText = "macOS не применила этот режим"
+    func enableHiDPI() {
+        guard live != nil else { return }
+        refresh()
+        guard let exact = DisplayModes(choices,current:current).matchingHiDPI else {
+            let alert = NSAlert()
+            alert.messageText = "HiDPI недоступен для этого режима"
+            alert.informativeText = "Выберите другое разрешение или частоту в меню. Текущий режим сохранён."
             alert.runModal()
             return
         }
-        alert.messageText = "Оставить \(mode.title)?"
+        apply(exact)
+    }
+    func apply(_ mode:MonitorMode) {
+        guard live != nil, let old = MonitorMode.current(id), !old.matches(mode) else { return }
+        defer { refresh() }
+        let alert = NSAlert()
+        let success = setMode(mode,on:id)
+        guard success, let actual = MonitorMode.current(id), mode.matches(actual) else {
+            let unchanged = MonitorMode.current(id).map { old.matches($0) } ?? false
+            let restored = unchanged || (live != nil && setMode(old,on:id))
+            alert.messageText = "macOS не применила \(mode.title)"
+            if !restored { alert.informativeText = "Проверьте разрешение в настройках дисплеев macOS." }
+            alert.runModal()
+            return
+        }
+        alert.messageText = "Оставить \(actual.title)?"
         alert.informativeText = "Через 15 секунд вернётся прежнее разрешение."
         alert.addButton(withTitle:"Оставить")
         alert.addButton(withTitle:"Вернуть")
@@ -245,12 +248,11 @@ final class Monitor: ObservableObject {
         NSApp.activate()
         let result = alert.runModal()
         timer.invalidate()
-        if result != .alertFirstButtonReturn, live != nil, CGDisplaySetDisplayMode(id,old,nil) != .success {
+        if result != .alertFirstButtonReturn, live != nil, !setMode(old,on:id) {
             let error = NSAlert()
             error.messageText = "Не удалось восстановить разрешение. Откройте настройки дисплеев macOS."
             error.runModal()
         }
-        refresh()
     }
 }
 
@@ -437,15 +439,36 @@ struct DisplayControls: View {
 struct ResolutionControls: View {
     @ObservedObject var m:Monitor
 
-    private func picker(_ name:String,_ text:String,_ list:[CGDisplayMode],rates:Bool=false) -> some View {
+    private func items(_ list:[MonitorMode],rates:Bool=false,defaultMode:MonitorMode?=nil) -> some View {
+        ForEach(list,id:\.title) { mode in
+            let changesRate = m.current.map { $0.refreshRate != mode.refreshRate } ?? false
+            let isDefault = mode.resolution == defaultMode?.resolution && mode.retina == defaultMode?.retina
+            let size = mode.resolution.title + (isDefault ? " (по умолчанию)" : "")
+            let title = rates ? mode.frequency : size + (changesRate ? " · " + mode.frequency : "")
+            Button {
+                DispatchQueue.main.async { m.apply(mode) }
+            } label: {
+                if mode.title == m.current?.title { Label(title,systemImage:"checkmark") }
+                else { Text(title) }
+            }
+        }
+    }
+
+    private func picker(_ name:String,_ text:String,_ list:DisplayModes,rates:Bool=false) -> some View {
         Menu {
-            ForEach(list,id:\.title) { mode in
-                let title = rates ? mode.frequency : mode.resolution.title
-                Button {
-                    DispatchQueue.main.async { m.apply(mode) }
-                } label: {
-                    if mode.title == m.current?.title { Label(title,systemImage:"checkmark") }
-                    else { Text(title) }
+            if rates {
+                items(list.rates,rates:true)
+            } else {
+                if !list.standard.isEmpty {
+                    Section("Стандартные") { items(list.standard,defaultMode:list.defaultMode) }
+                }
+                if !list.primary.isEmpty {
+                    Section("HiDPI") {
+                        items(list.primary,defaultMode:list.defaultMode)
+                        if !list.additional.isEmpty {
+                            Menu("Ещё HiDPI") { items(list.additional,defaultMode:list.defaultMode) }
+                        }
+                    }
                 }
             }
         } label: {
@@ -461,24 +484,26 @@ struct ResolutionControls: View {
     }
 
     var body:some View {
-        let list = HiDPIModes(m.choices,current:m.current)
-        if let best = list.recommended {
+        let list = DisplayModes(m.choices,current:m.current)
+        if !list.standard.isEmpty || !list.primary.isEmpty {
             HStack(spacing:7) {
-                if let current=m.current, current.retina {
+                if m.current?.retina == true {
                     Label("HiDPI",systemImage:"checkmark").font(.callout.weight(.medium))
                         .foregroundStyle(Color.accentColor).fixedSize()
-                    picker("Разрешение HiDPI",current.resolution.title,list.primary)
-                    picker("Частота обновления",current.frequency,list.rates,rates:true)
-                        .frame(width:96).disabled(list.rates.count < 2)
                 } else {
-                    Button("Включить HiDPI") { DispatchQueue.main.async { m.apply(best) } }
-                        .buttonStyle(.glassProminent).controlSize(.large)
-                        .help("Включить \(best.title)").accessibilityHint(best.title)
-                    picker("Разрешение HiDPI","Разрешение",list.primary)
+                    Button("HiDPI") { m.enableHiDPI() }
+                    .buttonStyle(.glassProminent).controlSize(.regular)
+                    .accessibilityLabel("Включить HiDPI")
+                    .help(list.matchingHiDPI?.title ?? "HiDPI недоступен при текущем разрешении и частоте")
+                }
+                picker("Разрешение",m.current?.resolution.title ?? "Разрешение",list)
+                if let current=m.current {
+                    picker("Частота обновления",current.frequency,list,rates:true)
+                        .frame(width:96).disabled(list.rates.count < 2)
                 }
             }
         } else {
-            Text("Нет доступных режимов HiDPI").font(.caption).foregroundStyle(.secondary)
+            Text("Нет доступных разрешений").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -609,26 +634,65 @@ if CommandLine.arguments.contains("--test-light") {
     exit(0)
 }
 if CommandLine.arguments.contains("--test-modes") {
+    // Exercise the private format without changing the display configuration.
+    func fixture(_ width:Int,_ height:Int,_ hz:Int,_ scale:Int=2) -> MonitorMode? {
+        var words=[UInt32](repeating:0,count:53)
+        words[2]=UInt32(width)
+        words[3]=UInt32(height)
+        words[46]=212
+        words[47]=UInt32(hz)*65536
+        words[48]=3
+        words[50]=UInt32(width*scale)
+        words[51]=UInt32(height*scale)
+        words[52]=Float(scale).bitPattern
+        return MonitorMode(description:words,index:0)
+    }
+    let wanted=fixture(2048,1152,100)!
+    let alternatives=[fixture(1280,720,100)!,fixture(2048,1152,75)!]
+    precondition(fixture(2048,1152,100,1)==nil)
+    precondition(MonitorMode(description:[],index:0)==nil)
+    precondition(DisplayModes(alternatives,current:wanted).matchingHiDPI==nil)
+    precondition(DisplayModes(alternatives+[wanted],current:wanted).matchingHiDPI?.matches(wanted)==true)
     let sizes = [(1280,720),(1024,576),(960,540),(960,600),(840,525),(800,600),(1280,720)]
         .map { Resolution(width:$0.0,height:$0.1) }
     precondition(Resolution.primary(sizes,active:nil) == Array(sizes.prefix(3)))
     precondition(Resolution.primary([],active:nil).isEmpty)
+    let standardSizes = [2560,2048,1920,1600,1280].map { Resolution(width:$0,height:$0*9/16) }
+    precondition(Resolution.primary(standardSizes + [Resolution(width:1920,height:1200),Resolution(width:1344,height:756)],active:nil) == standardSizes)
     let many = [3840,3200,2560,2048,1920,1600,1280,960].map { Resolution(width:$0,height:$0*9/16) }
     let short = Resolution.primary(many,active:many.last)
     precondition(short.count == 5 && short.first == many.first && short.last == many.last)
     for screen in NSScreen.external {
         let options = modes(screen.did)
-        let current = CGDisplayCopyDisplayMode(screen.did)
-        let list = HiDPIModes(options,current:current)
+        let current = MonitorMode.current(screen.did)
+        let list = DisplayModes(options,current:current)
         print(screen.localizedName,list.primary.map(\.title))
+        print("Additional",list.additional.map(\.title))
+        if let match=list.matchingHiDPI {
+            print("HiDPI button:",match.title,"render",match.pixelWidth,"x",match.pixelHeight)
+        }
+        print("Standard",list.standard.map(\.title),"Default",list.defaultMode?.title ?? "—")
         precondition(list.primary.count <= 5 && Set(list.primary.map(\.resolution)).count == list.primary.count)
-        precondition(HiDPIModes(options.filter { !$0.retina },current:current).primary.isEmpty)
+        let standardOnly = DisplayModes(options.filter { !$0.retina },current:current)
+        precondition(standardOnly.primary.isEmpty && standardOnly.additional.isEmpty)
+        let supported = Dictionary(grouping:options.filter(\.retina),by:\.resolution)
         for option in options {
-            let menu = HiDPIModes(options,current:option)
-            precondition(menu.primary.allSatisfy(\.retina))
-            precondition(menu.rates.allSatisfy { $0.retina && $0.resolution == option.resolution })
-            if !option.retina { precondition(menu.rates.isEmpty) }
-            else { precondition(menu.primary.contains { $0.title == option.title }) }
+            let menu = DisplayModes(options,current:option)
+            let expected = options.first { $0.retina && $0.resolution == option.resolution && abs($0.refreshRate-option.refreshRate) < 0.001 }
+            precondition(menu.matchingHiDPI?.title == expected?.title)
+            let all = menu.primary + menu.additional
+            precondition(all.allSatisfy(\.retina) && all.count == supported.count)
+            precondition(Set(all.map(\.resolution)) == Set(supported.keys))
+            for mode in all {
+                let hz = supported[mode.resolution]!.map(\.refreshRate)
+                precondition(mode.refreshRate == (hz.contains(option.refreshRate) ? option.refreshRate : hz.max()!))
+            }
+            precondition(menu.standard.allSatisfy { !$0.retina })
+            precondition(Set(menu.standard.map(\.resolution)).count == menu.standard.count)
+            precondition(menu.rates.allSatisfy { $0.retina == option.retina && $0.resolution == option.resolution })
+            precondition(menu.rates.contains { $0.title == option.title })
+            let selectedGroup = option.retina ? menu.primary : menu.standard
+            precondition(selectedGroup.contains { $0.title == option.title })
         }
         print("Checked",options.count,"modes")
     }
@@ -654,7 +718,7 @@ if CommandLine.arguments.contains("--test-routing") {
 if CommandLine.arguments.contains("--check") {
     for s in NSScreen.external {
         let list = modes(s.did)
-        print(s.localizedName,CGDisplayCopyDisplayMode(s.did)?.title ?? "?",list.count,"modes")
+        print(s.localizedName,MonitorMode.current(s.did)?.title ?? "?",list.count,"modes")
         print(list.filter{$0.retina}.prefix(15).map{$0.title})
         print("DDC",ddc(s.did,"get") ?? -1,ddc(s.did,"max") ?? -1)
     }
