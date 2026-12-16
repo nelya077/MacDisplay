@@ -6,6 +6,8 @@
 
 **[Скачать MacDisplay для Apple Silicon](https://github.com/nelya077/MacDisplay/releases/latest/download/MacDisplay.zip)** · [Все версии](https://github.com/nelya077/MacDisplay/releases)
 
+https://github.com/user-attachments/assets/b7e62a1c-a80e-438f-b1cc-9e2304c2d0f0
+
 ## Установка
 
 1. Распакуйте `MacDisplay.zip` и перенесите `MacDisplay.app` в «Программы».
