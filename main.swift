@@ -24,8 +24,8 @@ let queue = DispatchQueue(label:"local.macdisplay.ddc")
 func ddc(_ id: ID,_ command:String,_ value:Int? = nil) -> Int? {
     guard CGDisplayIsOnline(id) != 0, CGDisplayIsBuiltin(id) == 0, CGDisplayIsInMirrorSet(id) == 0 else { return nil }
     let p = Process(), pipe = Pipe()
-    p.executableURL = Bundle.main.url(forAuxiliaryExecutable:"m1ddc")
-    guard p.executableURL != nil else { return nil }
+    guard let helper = Bundle.main.url(forAuxiliaryExecutable:"m1ddc") else { return nil }
+    p.executableURL = helper
     p.arguments = ["display","id=\(id)",command,"luminance"] + (value.map { [String($0)] } ?? [])
     p.standardOutput = pipe
     p.standardError = FileHandle.nullDevice
@@ -228,14 +228,15 @@ final class Monitor: ObservableObject {
         shade?.orderOut(nil)
     }
     func apply(_ mode:CGDisplayMode) {
-        guard live != nil, let old = CGDisplayCopyDisplayMode(id) else { return }
+        guard mode.retina, live != nil, let old = CGDisplayCopyDisplayMode(id), old.title != mode.title,
+              modes(id).contains(where: { $0.title == mode.title }) else { return }
         let alert = NSAlert()
         guard CGDisplaySetDisplayMode(id,mode,nil) == .success else {
             alert.messageText = "macOS не применила этот режим"
             alert.runModal()
             return
         }
-        alert.messageText = "Оставить разрешение \(mode.width) × \(mode.height)?"
+        alert.messageText = "Оставить \(mode.title)?"
         alert.informativeText = "Через 15 секунд вернётся прежнее разрешение."
         alert.addButton(withTitle:"Оставить")
         alert.addButton(withTitle:"Вернуть")
@@ -331,7 +332,6 @@ final class Controller: NSObject, NSApplicationDelegate, ObservableObject {
         item.button?.action = #selector(toggle)
         panel.behavior = .transient
         panel.delegate = self
-        panel.contentViewController = NSHostingController(rootView:Dashboard(c:self))
         NotificationCenter.default.addObserver(self,selector:#selector(scan),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         let center=NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification,NSWorkspace.screensDidSleepNotification] {
@@ -363,12 +363,30 @@ final class Controller: NSObject, NSApplicationDelegate, ObservableObject {
         else { keys.stop() }
         if enabled != keys.active { enabled = keys.active }
     }
+    private func fitPanel(_ height:CGFloat, on screen:NSScreen?) {
+        let available = (screen?.visibleFrame.height ?? 640) - 48
+        let size = NSSize(width:338,height:min(ceil(height), max(100, floor(available))))
+        if panel.contentSize != size { panel.contentSize = size }
+    }
     @objc func toggle() {
         if panel.isShown { panel.performClose(nil); return }
         login.refresh()
         scan()
         if let m = target, m.maximum != nil { m.probe() }
         if let b = item.button {
+            // The status item may now be on a different screen, or the controls may have changed.
+            let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? b.window?.screen
+            let content = Dashboard(c:self)
+            let height = NSHostingView(rootView:content).fittingSize.height
+            let host = NSHostingController(rootView:ScrollView(.vertical) {
+                content.onGeometryChange(for:CGFloat.self,of:{ $0.size.height }) { [weak self] value in
+                    guard let self, value > 0 else { return }
+                    self.fitPanel(value,on:self.panel.contentViewController?.view.window?.screen ?? screen)
+                }
+            }.scrollBounceBehavior(.basedOnSize))
+            host.sizingOptions = []
+            panel.contentViewController = host
+            fitPanel(height,on:screen)
             NSApp.activate()
             panel.show(relativeTo:b.bounds,of:b,preferredEdge:.minY)
         }
@@ -389,6 +407,7 @@ extension Controller:NSPopoverDelegate {
         panelTimer?.invalidate()
         panelTimer=nil
         builtIn.setEditing(false)
+        panel.contentViewController = nil
     }
 }
 struct DisplayControls: View {
@@ -410,39 +429,56 @@ struct DisplayControls: View {
             }.toggleStyle(.switch).controlSize(.small).disabled(!m.ready)
              .accessibilityLabel("Автояркость")
              .help("По датчику света MacBook. Установите комфортную яркость вручную, чтобы запомнить её для текущего освещения.")
-            Menu {
-                ForEach([true,false],id:\.self) { high in
-                    let options = m.choices.filter { $0.retina == high }
-                    if !options.isEmpty {
-                        Section(high ? "Высокое разрешение · HiDPI" : "Стандартное") {
-                            ForEach(options,id:\.title) { mode in
-                                Button {
-                                    DispatchQueue.main.async { m.apply(mode) }
-                                } label: {
-                                    if m.current?.title == mode.title {
-                                        Label(mode.title,systemImage:"checkmark")
-                                    } else { Text(mode.title) }
-                                }
-                            }
-                        }
-                    }
+            ResolutionControls(m:m)
+        }
+    }
+}
+
+struct ResolutionControls: View {
+    @ObservedObject var m:Monitor
+
+    private func picker(_ name:String,_ text:String,_ list:[CGDisplayMode],rates:Bool=false) -> some View {
+        Menu {
+            ForEach(list,id:\.title) { mode in
+                let title = rates ? mode.frequency : mode.resolution.title
+                Button {
+                    DispatchQueue.main.async { m.apply(mode) }
+                } label: {
+                    if mode.title == m.current?.title { Label(title,systemImage:"checkmark") }
+                    else { Text(title) }
                 }
-            } label: {
-                HStack(spacing:10) {
-                    Image(systemName:"rectangle.inset.filled").foregroundStyle(.secondary)
-                    Text(m.current?.title ?? "Разрешение").fontWeight(.medium)
-                    Spacer(minLength:0)
-                    Image(systemName:"chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(.secondary)
-                }.padding(.horizontal,13).frame(height:36).contentShape(Capsule())
             }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-            .glassEffect(.regular.interactive(),in:.capsule)
-            .help("Разрешение и частота обновления")
-            .accessibilityLabel("Разрешение")
-            .accessibilityValue(m.current?.title ?? "Выбрать")
-            if !m.choices.contains(where:{$0.retina}) {
-                Text("Нет доступных режимов HiDPI").font(.caption).foregroundStyle(.secondary)
+        } label: {
+            HStack(spacing:4) {
+                Text(text).fontWeight(.medium).lineLimit(1).minimumScaleFactor(0.82)
+                Image(systemName:"chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }.frame(maxWidth:.infinity).frame(height:32).contentShape(Capsule())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .glassEffect(.regular.interactive(),in:.capsule)
+        .accessibilityLabel(name).accessibilityValue(text)
+    }
+
+    var body:some View {
+        let list = HiDPIModes(m.choices,current:m.current)
+        if let best = list.recommended {
+            HStack(spacing:7) {
+                if let current=m.current, current.retina {
+                    Label("HiDPI",systemImage:"checkmark").font(.callout.weight(.medium))
+                        .foregroundStyle(Color.accentColor).fixedSize()
+                    picker("Разрешение HiDPI",current.resolution.title,list.primary)
+                    picker("Частота обновления",current.frequency,list.rates,rates:true)
+                        .frame(width:96).disabled(list.rates.count < 2)
+                } else {
+                    Button("Включить HiDPI") { DispatchQueue.main.async { m.apply(best) } }
+                        .buttonStyle(.glassProminent).controlSize(.large)
+                        .help("Включить \(best.title)").accessibilityHint(best.title)
+                    picker("Разрешение HiDPI","Разрешение",list.primary)
+                }
             }
+        } else {
+            Text("Нет доступных режимов HiDPI").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -470,7 +506,7 @@ struct MonitorTitle: View {
             if c.monitors.count > 1 {
                 Picker("Монитор",selection:$c.selected) {
                     ForEach(c.monitors,id:\.id) { Text($0.name).tag($0.id) }
-                }.labelsHidden().fixedSize()
+                }.labelsHidden().lineLimit(1).frame(maxWidth:190)
             } else {
                 Text("MacDisplay").font(.headline)
             }
@@ -483,7 +519,7 @@ struct MonitorTitle: View {
 struct Dashboard: View {
     @ObservedObject var c:Controller
     var body: some View {
-        VStack(alignment:.leading,spacing:15) {
+        VStack(alignment:.leading,spacing:11) {
             HStack(spacing:11) {
                 Image(systemName:"display")
                     .font(.system(size:18,weight:.medium))
@@ -536,7 +572,11 @@ struct Dashboard: View {
             }
             Divider()
             LoginRow(login:c.login)
-        }.padding(18).frame(width:338).fixedSize(horizontal:false,vertical:true)
+            Button { NSApp.terminate(nil) } label: {
+                Label("Завершить MacDisplay",systemImage:"power")
+                    .frame(maxWidth:.infinity)
+            }.buttonStyle(.glass).controlSize(.large)
+        }.padding(.horizontal,18).padding(.vertical,15).frame(width:338).fixedSize(horizontal:false,vertical:true)
     }
 }
 let app = NSApplication.shared
@@ -566,6 +606,32 @@ if CommandLine.arguments.contains("--test-light") {
         }
     }
     print("Ramps OK. Sensor:",AmbientSensor().readLux() as Any)
+    exit(0)
+}
+if CommandLine.arguments.contains("--test-modes") {
+    let sizes = [(1280,720),(1024,576),(960,540),(960,600),(840,525),(800,600),(1280,720)]
+        .map { Resolution(width:$0.0,height:$0.1) }
+    precondition(Resolution.primary(sizes,active:nil) == Array(sizes.prefix(3)))
+    precondition(Resolution.primary([],active:nil).isEmpty)
+    let many = [3840,3200,2560,2048,1920,1600,1280,960].map { Resolution(width:$0,height:$0*9/16) }
+    let short = Resolution.primary(many,active:many.last)
+    precondition(short.count == 5 && short.first == many.first && short.last == many.last)
+    for screen in NSScreen.external {
+        let options = modes(screen.did)
+        let current = CGDisplayCopyDisplayMode(screen.did)
+        let list = HiDPIModes(options,current:current)
+        print(screen.localizedName,list.primary.map(\.title))
+        precondition(list.primary.count <= 5 && Set(list.primary.map(\.resolution)).count == list.primary.count)
+        precondition(HiDPIModes(options.filter { !$0.retina },current:current).primary.isEmpty)
+        for option in options {
+            let menu = HiDPIModes(options,current:option)
+            precondition(menu.primary.allSatisfy(\.retina))
+            precondition(menu.rates.allSatisfy { $0.retina && $0.resolution == option.resolution })
+            if !option.retina { precondition(menu.rates.isEmpty) }
+            else { precondition(menu.primary.contains { $0.title == option.title }) }
+        }
+        print("Checked",options.count,"modes")
+    }
     exit(0)
 }
 if CommandLine.arguments.contains("--test-routing") {

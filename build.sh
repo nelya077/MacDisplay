@@ -21,7 +21,7 @@ cp Icon.swift "$stage/"
     swift Icon.swift
     iconutil -c icns MacDisplay.iconset -o "$app/Resources/MacDisplay.icns"
 )
-swiftc -O -file-prefix-map "$PWD"=. main.swift Keys.swift Login.swift Effects.swift Ambient.swift BuiltIn.swift -o "$app/MacOS/MacDisplay"
+swiftc -O -file-prefix-map "$PWD"=. main.swift Keys.swift Login.swift Effects.swift Ambient.swift BuiltIn.swift DisplayModes.swift -o "$app/MacOS/MacDisplay"
 codesign --force --sign - "$app/MacOS/m1ddc"
 codesign --force --sign - "$stage/MacDisplay.app"
 codesign --verify --deep --strict "$stage/MacDisplay.app"
