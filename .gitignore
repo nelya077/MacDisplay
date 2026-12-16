@@ -1,0 +1,13 @@
+.DS_Store
+*.xcuserstate
+xcuserdata/
+.env
+.build/
+build/
+*.app/
+*.dSYM/
+*.zip
+MacDisplay.iconset/
+ddc/.objects/
+ddc/library/
+ddc/m1ddc
